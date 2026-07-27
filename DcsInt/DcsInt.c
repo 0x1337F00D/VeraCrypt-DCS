@@ -1468,7 +1468,11 @@ UefiMain(
 		}
 	}
 
+#if CRYPTOPP_BOOL_ARMV8
+	DetectArmFeatures();
+#else
 	DetectX86Features();
+#endif
 	res = SecRegionTryDecrypt();
 	if (gTpm != NULL) {
 		gTpm->Lock(gTpm);

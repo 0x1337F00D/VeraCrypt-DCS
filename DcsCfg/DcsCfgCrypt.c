@@ -1598,7 +1598,7 @@ PartitionOuterInit(
 		MEM_FREE(DeCryptoHeader);
 		DeCryptoHeader = BackupHeader;
 		AskAsciiString("Encrypted GPT file name:", fname8, sizeof(fname8), 1, "gpt_enc");
-		AsciiStrToUnicodeStr(fname8, fname16);
+		AsciiStrToUnicodeStrS(fname8, fname16, sizeof(fname16) / sizeof(fname16[0]));
 		DcsDiskEntrysFileName = fname16;
 		DeListSaveToFile();
 	}
@@ -1611,7 +1611,7 @@ PartitionOuterInit(
 		DcsHidePart.EndingLBA = GptMainEntrys[endIndex].EndingLBA;
 		GptHideParts();
 		AskAsciiString("Hidden GPT file name:", fname8, sizeof(fname8), 1, "gpt_hidden");
-		AsciiStrToUnicodeStr(fname8, fname16);
+		AsciiStrToUnicodeStrS(fname8, fname16, sizeof(fname16) / sizeof(fname16[0]));
 		DcsDiskEntrysFileName = fname16;
 		DeListSaveToFile();
 	}
@@ -1994,7 +1994,11 @@ GptCryptFile(
 		goto error;
 	}
 
+#if CRYPTOPP_BOOL_ARMV8
+	DetectArmFeatures();
+#else
 	DetectX86Features();
+#endif
 	CopyMem(Header, regionData, sizeof(Header));
 	res = TryHeaderDecrypt(Header, &gAuthCryptInfo, NULL);
 	if(EFI_ERROR(res)){

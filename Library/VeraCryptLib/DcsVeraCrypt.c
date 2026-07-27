@@ -108,7 +108,7 @@ VCAuthLoadConfig()
 	strTemp = MEM_ALLOC(MAX_MSG);
 	VCCONFIG_ALLOC(gPasswordPictureFileName, MAX_MSG * 2);
 	ConfigReadString("PasswordPicture", "\\EFI\\VeraCrypt\\login.bmp", strTemp, MAX_MSG);
-	AsciiStrToUnicodeStr(strTemp, gPasswordPictureFileName);
+	AsciiStrToUnicodeStrS(strTemp, gPasswordPictureFileName, MAX_MSG);
 	MEM_FREE(strTemp);
 
 	VCCONFIG_ALLOC(gPasswordPictureChars, MAX_MSG);
