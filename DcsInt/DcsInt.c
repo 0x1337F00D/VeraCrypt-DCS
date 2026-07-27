@@ -66,6 +66,15 @@ typedef struct _BOOT_PARAMS {
 } BOOT_PARAMS, *PBOOT_PARAMS;
 #pragma pack()
 
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+typedef char VC_ARM64_BOOT_PARAMS_SIZE_CHECK[sizeof(BOOT_PARAMS) == 158 ? 1 : -1];
+typedef char VC_ARM64_BOOT_ARGS_HANDOFF_SIZE_CHECK[
+	sizeof(VeraCryptArm64BootArgsHandoffPayloadHeader) + sizeof(BOOT_PARAMS) == 190 ? 1 : -1];
+typedef char VC_ARM64_BOOT_ARGS_HANDOFF_ATTRIBUTES_CHECK[
+	VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_ATTRIBUTES ==
+		(EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS) ? 1 : -1];
+#endif
+
 UINT32                  gHeaderSaltCrc32 = 0;
 PBOOT_PARAMS            bootParams = NULL;
 // #define EFI_BOOTARGS_REGIONS_TEST ,0x9000000, 0xA000000
@@ -106,6 +115,10 @@ CleanSensitiveData(BOOLEAN bClearBootParams)
 
 	if (bootParams != NULL && bClearBootParams) {
 		MEM_BURN(bootParams, sizeof(*bootParams));
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+		MEM_FREE(bootParams);
+		bootParams = NULL;
+#endif
 	}
 
 	if (gAutoPassword != NULL) {
@@ -125,6 +138,11 @@ void HaltPrint(const CHAR16* Msg)
 
 EFI_STATUS
 GetBootParamsMemory() {
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+	if (bootParams != NULL) return EFI_SUCCESS;
+	bootParams = (PBOOT_PARAMS)MEM_ALLOC(sizeof(*bootParams));
+	return bootParams == NULL ? EFI_OUT_OF_RESOURCES : EFI_SUCCESS;
+#else
 	EFI_STATUS              status = 0;
 	UINTN                   index;
 	if (bootParams != NULL) return EFI_SUCCESS;
@@ -135,18 +153,26 @@ GetBootParamsMemory() {
 		}
 	}
 	return status;
+#endif
 }
 
 EFI_STATUS
 SetSecRegionParamsMemory() {
 	EFI_STATUS              status = 0;
+#if !defined(_M_ARM64) && !defined(MDE_CPU_AARCH64)
 	UINTN                   index;
 	UINT8*                  secRegion = NULL;
+#endif
 	UINT32                  crc;
 	if (bootParams == NULL) return EFI_NOT_READY;
 
 	bootParams->SecRegion.Ptr = 0;
 	bootParams->SecRegion.Size = 0;
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+	if (DeList != NULL) {
+		return EFI_UNSUPPORTED;
+	}
+#else
 	if (DeList != NULL) {
 		for (index = 0; index < sizeof(BootArgsRegions) / sizeof(BootArgsRegions[1]); ++index) {
 			status = PrepareMemory(BootArgsRegions[index], DeList->DataSize, &secRegion);
@@ -159,6 +185,7 @@ SetSecRegionParamsMemory() {
 			}
 		}
 	}
+#endif
 	status = gBS->CalculateCrc32(&bootParams->SecRegion, sizeof(SECREGION_BOOT_PARAMS) - 4, &crc);
 	bootParams->SecRegion.Crc = crc;
 	return status;
@@ -188,8 +215,12 @@ PrepareBootParams(
 		bootParams->BootCryptoInfo.ea = (uint16)cryptoInfo->ea;
 		bootParams->BootCryptoInfo.mode = (uint16)cryptoInfo->mode;
 		bootParams->BootCryptoInfo.pkcs5 = (uint16)cryptoInfo->pkcs5;
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+		status = SetSecRegionParamsMemory();
+#else
 		SetSecRegionParamsMemory();
 		status = EFI_SUCCESS;
+#endif
 	}
 
 	// Clean auth data
@@ -198,6 +229,80 @@ PrepareBootParams(
 
 	return status;
 }
+
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+static EFI_STATUS
+ClearArm64BootArgsHandoffPayloadVariable()
+{
+	EFI_STATUS status;
+
+	status = EfiSetVar(
+		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VARIABLE_NAME,
+		&gEfiDcsVariableGuid,
+		NULL,
+		0,
+		0);
+	return status == EFI_NOT_FOUND ? EFI_SUCCESS : status;
+}
+
+static EFI_STATUS
+PublishArm64BootArgsHandoffPayload()
+{
+	EFI_STATUS status;
+	UINTN headerSize;
+	UINTN payloadSize;
+	UINTN variableSize;
+	UINT8 *variable;
+	UINT8 *payload;
+	VeraCryptArm64BootArgsHandoffPayloadHeader *header;
+
+	if (bootParams == NULL) {
+		return EFI_NOT_READY;
+	}
+	if (DeList != NULL || bootParams->SecRegion.Ptr != 0 || bootParams->SecRegion.Size != 0) {
+		return EFI_UNSUPPORTED;
+	}
+
+	headerSize = sizeof(VeraCryptArm64BootArgsHandoffPayloadHeader);
+	payloadSize = sizeof(*bootParams);
+	variableSize = headerSize + payloadSize;
+	variable = (UINT8 *)MEM_ALLOC(variableSize);
+	if (variable == NULL) {
+		return EFI_OUT_OF_RESOURCES;
+	}
+
+	header = (VeraCryptArm64BootArgsHandoffPayloadHeader *)variable;
+	payload = variable + headerSize;
+	CopyMem(payload, bootParams, payloadSize);
+
+	header->Magic = VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_MAGIC;
+	header->Version = VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VERSION;
+	header->Size = (UINT32)headerSize;
+	header->BootArgsOffset = TC_BOOT_LOADER_ARGS_OFFSET;
+	header->PayloadLength = (UINT32)payloadSize;
+	header->PayloadCrc32 = GetCrc32(payload, (int)payloadSize);
+	header->Crc32 = GetCrc32(
+		(uint8 *)header,
+		(int)((uint8 *)&header->Crc32 - (uint8 *)header));
+
+	status = EfiSetVar(
+		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VARIABLE_NAME,
+		&gEfiDcsVariableGuid,
+		variable,
+		variableSize,
+		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_ATTRIBUTES);
+
+	MEM_BURN(variable, variableSize);
+	MEM_FREE(variable);
+
+	if (!EFI_ERROR(status)) {
+		MEM_BURN(bootParams, sizeof(*bootParams));
+		MEM_FREE(bootParams);
+		bootParams = NULL;
+	}
+	return status;
+}
+#endif
 
 void GetIntersection(uint64 start1, uint32 length1, uint64 start2, uint64 end2, uint64 *intersectStart, uint32 *intersectLength)
 {
@@ -1246,6 +1351,13 @@ UefiMain(
 
 	InitBio();
 	InitFS();
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+	res = ClearArm64BootArgsHandoffPayloadVariable();
+	if (EFI_ERROR(res)) {
+		ERR_PRINT(L"Can not clear stale ARM64 boot params: %r\n", res);
+		return res;
+	}
+#endif
 	gRescueBoot = IsRescueBoot();
 	if (gRescueBoot) {
 		res = GetRescueExecPartGuid(&gRescueExecPartGuid);
@@ -1382,6 +1494,14 @@ UefiMain(
 		ERR_PRINT(L"Can not set params for OS: %r", res);
 		return OnExit(gOnExitFailed, OnExitAuthFaild, res);
 	}
+
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+	res = PublishArm64BootArgsHandoffPayload();
+	if (EFI_ERROR(res)) {
+		ERR_PRINT(L"Can not publish ARM64 boot params: %r", res);
+		return OnExit(gOnExitFailed, OnExitAuthFaild, res);
+	}
+#endif
 
 	// Install decrypt
 	res = EfiLibInstallDriverBindingComponentName2(
