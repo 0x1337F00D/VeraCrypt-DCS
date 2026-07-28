@@ -98,6 +98,10 @@ EFI_GUID                *gRescueExecPartGuid = NULL;
 
 #define DCS_AUTH_DATA_ZONE_SIZE (128 * 1024)
 
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+static EFI_STATUS ClearArm64BootArgsHandoffPayloadVariable();
+#endif
+
 VOID
 CleanSensitiveData(BOOLEAN bClearBootParams)
 {
@@ -120,6 +124,15 @@ CleanSensitiveData(BOOLEAN bClearBootParams)
 		bootParams = NULL;
 #endif
 	}
+
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+	if (bClearBootParams) {
+		EFI_STATUS clearStatus = ClearArm64BootArgsHandoffPayloadVariable();
+		if (EFI_ERROR(clearStatus)) {
+			ERR_PRINT(L"Can not clear ARM64 boot params: %r\n", clearStatus);
+		}
+	}
+#endif
 
 	if (gAutoPassword != NULL) {
 		MEM_BURN(gAutoPassword, MAX_PASSWORD);
@@ -234,15 +247,42 @@ PrepareBootParams(
 static EFI_STATUS
 ClearArm64BootArgsHandoffPayloadVariable()
 {
-	EFI_STATUS status;
+	EFI_STATUS deleteStatus;
+	EFI_STATUS wipeStatus;
+	UINT8 zeroPayload[
+		sizeof(VeraCryptArm64BootArgsHandoffPayloadHeader) + sizeof(BOOT_PARAMS)];
 
-	status = EfiSetVar(
+	deleteStatus = EfiSetVar(
 		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VARIABLE_NAME,
 		&gEfiDcsVariableGuid,
 		NULL,
 		0,
 		0);
-	return status == EFI_NOT_FOUND ? EFI_SUCCESS : status;
+	if (!EFI_ERROR(deleteStatus) || deleteStatus == EFI_NOT_FOUND) {
+		return EFI_SUCCESS;
+	}
+
+	ZeroMem(zeroPayload, sizeof(zeroPayload));
+	wipeStatus = EfiSetVar(
+		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VARIABLE_NAME,
+		&gEfiDcsVariableGuid,
+		zeroPayload,
+		sizeof(zeroPayload),
+		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_ATTRIBUTES);
+	deleteStatus = EfiSetVar(
+		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VARIABLE_NAME,
+		&gEfiDcsVariableGuid,
+		NULL,
+		0,
+		0);
+	MEM_BURN(zeroPayload, sizeof(zeroPayload));
+
+	if (!EFI_ERROR(wipeStatus)
+		|| !EFI_ERROR(deleteStatus)
+		|| deleteStatus == EFI_NOT_FOUND) {
+		return EFI_SUCCESS;
+	}
+	return deleteStatus;
 }
 
 static EFI_STATUS
@@ -375,6 +415,39 @@ GetBlockIoByProtocol(
 		DcsIntBlockIo = DcsIntBlockIo->Next;
 	}
 	return NULL;
+}
+
+static EFI_STATUS
+IntBlockIo_UnhookAll()
+{
+	EFI_STATUS status;
+
+	while (DcsIntBlockIoFirst != NULL) {
+		DCSINT_BLOCK_IO *blockIo = DcsIntBlockIoFirst;
+
+		if (blockIo->Sign != DCSINT_BLOCK_IO_SIGN
+			|| blockIo->BlockIo == NULL
+			|| blockIo->LowRead == NULL
+			|| blockIo->LowWrite == NULL) {
+			return EFI_COMPROMISED_DATA;
+		}
+
+		blockIo->BlockIo->ReadBlocks = blockIo->LowRead;
+		blockIo->BlockIo->WriteBlocks = blockIo->LowWrite;
+		status = gBS->ReinstallProtocolInterface(
+			blockIo->Controller,
+			&gEfiBlockIoProtocolGuid,
+			blockIo->BlockIo,
+			blockIo->BlockIo);
+		if (EFI_ERROR(status)) {
+			return status;
+		}
+
+		DcsIntBlockIoFirst = blockIo->Next;
+		MEM_BURN(blockIo, sizeof(*blockIo));
+		MEM_FREE(blockIo);
+	}
+	return EFI_SUCCESS;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1146,13 +1219,16 @@ OnExit(
 	CHAR8* delayStr = NULL;
 	EFI_GUID *guid = NULL;
 	CHAR16  *fileStr  = NULL;
+	BOOLEAN sensitiveDataCleaned = FALSE;
 
-	if (EFI_ERROR(retValue))
-	{
+	if (EFI_ERROR(retValue)) {
 		CleanSensitiveData(TRUE);
+		sensitiveDataCleaned = TRUE;
 	}
 
-	if (action == NULL) return retValue;
+	if (action == NULL) {
+		return retValue;
+	}
 
 	if (OnExitGetParam(action, "guid", &guidStr, NULL)) {
 		EFI_GUID tmp;
@@ -1210,7 +1286,6 @@ OnExit(
 			res = EfiFindPartByGUID(guid, &h);
 			if (EFI_ERROR(res)) {
 				ERR_PRINT(L"\nCan't find start partition\n");
-				CleanSensitiveData(TRUE);
 				retValue = EFI_DCS_HALT_REQUESTED;
 				goto exit;
 			}
@@ -1219,14 +1294,12 @@ OnExit(
 				res = EfiExec(h, fileStr);
 				if (EFI_ERROR(res)) {
 					ERR_PRINT(L"\nStart %s - %r\n", fileStr, res);
-					CleanSensitiveData(TRUE);
 					retValue = EFI_DCS_HALT_REQUESTED;
 					goto exit;
 				}
 			}
 			else {
 				ERR_PRINT(L"\nNo EFI execution path specified. Halting!\n");
-				CleanSensitiveData(TRUE);
 				retValue = EFI_DCS_HALT_REQUESTED;
 				goto exit;
 			}
@@ -1255,6 +1328,10 @@ OnExit(
 	}
 
 exit:
+	if (!sensitiveDataCleaned && EFI_ERROR(retValue)) {
+		CleanSensitiveData(TRUE);
+	}
+
 	MEM_FREE(guidStr);
 	MEM_FREE(exitStatusStr);
 	MEM_FREE(messageStr);
@@ -1336,6 +1413,37 @@ PauseHandleInfo(
 		EfiPrintDevicePath(hndle);
 		Pause(seconds);
 		OUT_PRINT(L"\n");
+	}
+}
+
+static VOID
+RollbackDcsIntSetup(
+	IN BOOLEAN closeVirtualAddressChangeEvent)
+{
+	EFI_STATUS status;
+
+	if (closeVirtualAddressChangeEvent) {
+		status = gBS->CloseEvent(mVirtualAddrChangeEvent);
+		if (EFI_ERROR(status)) {
+			ERR_PRINT(L"Can not close virtual-address-change event: %r\n", status);
+			HaltPrint(L"DcsInt setup rollback failed");
+		}
+		mVirtualAddrChangeEvent = NULL;
+	}
+
+	status = IntBlockIo_UnhookAll();
+	if (EFI_ERROR(status)) {
+		ERR_PRINT(L"Can not restore DcsInt block I/O hooks: %r\n", status);
+		HaltPrint(L"DcsInt setup rollback failed");
+	}
+
+	status = EfiLibUninstallDriverBindingComponentName2(
+		&g_DcsIntDriverBinding,
+		&gDcsIntComponentName,
+		&gDcsIntComponentName2);
+	if (EFI_ERROR(status)) {
+		ERR_PRINT(L"Can not uninstall DcsInt driver binding: %r\n", status);
+		HaltPrint(L"DcsInt setup rollback failed");
 	}
 }
 
@@ -1499,14 +1607,6 @@ UefiMain(
 		return OnExit(gOnExitFailed, OnExitAuthFaild, res);
 	}
 
-#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
-	res = PublishArm64BootArgsHandoffPayload();
-	if (EFI_ERROR(res)) {
-		ERR_PRINT(L"Can not publish ARM64 boot params: %r", res);
-		return OnExit(gOnExitFailed, OnExitAuthFaild, res);
-	}
-#endif
-
 	// Install decrypt
 	res = EfiLibInstallDriverBindingComponentName2(
 		ImageHandle,
@@ -1529,6 +1629,33 @@ UefiMain(
 		&gEfiEventVirtualAddressChangeGuid,
 		&mVirtualAddrChangeEvent
 		);
+	if (EFI_ERROR(res)) {
+		ERR_PRINT(L"Can not create virtual-address-change event: %r\n", res);
+		RollbackDcsIntSetup(FALSE);
+		return OnExit(gOnExitFailed, OnExitAuthFaild, res);
+	}
 
-	return OnExit(gOnExitSuccess, OnExitSuccess, res);
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+	res = PublishArm64BootArgsHandoffPayload();
+	if (EFI_ERROR(res)) {
+		ERR_PRINT(L"Can not publish ARM64 boot params: %r", res);
+		RollbackDcsIntSetup(TRUE);
+		return OnExit(gOnExitFailed, OnExitAuthFaild, res);
+	}
+#endif
+
+	res = OnExit(gOnExitSuccess, OnExitSuccess, res);
+	if (EFI_ERROR(res)) {
+		RollbackDcsIntSetup(TRUE);
+#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
+		{
+			EFI_STATUS clearStatus = ClearArm64BootArgsHandoffPayloadVariable();
+			if (EFI_ERROR(clearStatus)) {
+				ERR_PRINT(L"Can not clear ARM64 boot params: %r\n", clearStatus);
+				HaltPrint(L"ARM64 boot parameter cleanup failed");
+			}
+		}
+#endif
+	}
+	return res;
 }
