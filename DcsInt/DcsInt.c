@@ -69,11 +69,11 @@ typedef struct _BOOT_PARAMS {
 #if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
 typedef char VC_ARM64_BOOT_PARAMS_SIZE_CHECK[sizeof(BOOT_PARAMS) == 158 ? 1 : -1];
 typedef char VC_ARM64_BOOT_ARGS_HANDOFF_SIZE_CHECK[
-	sizeof(VeraCryptArm64BootArgsHandoffPayloadHeader) + sizeof(BOOT_PARAMS) == 190 ? 1 : -1];
+	VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_LENGTH ==
+		sizeof(VeraCryptArm64BootArgsHandoffPayloadHeader) + sizeof(BOOT_PARAMS) ? 1 : -1];
 typedef char VC_ARM64_BOOT_ARGS_HANDOFF_ATTRIBUTES_CHECK[
-	VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_ATTRIBUTES ==
-		(EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
-		 EFI_VARIABLE_RUNTIME_ACCESS) ? 1 : -1];
+	VC_ARM64_BOOT_ARGS_HANDOFF_VARIABLE_ATTRIBUTES ==
+		(EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS) ? 1 : -1];
 #endif
 
 UINT32                  gHeaderSaltCrc32 = 0;
@@ -98,10 +98,6 @@ BOOLEAN                 gRescueTargetDiskIdentified = FALSE;
 EFI_GUID                *gRescueExecPartGuid = NULL;
 
 #define DCS_AUTH_DATA_ZONE_SIZE (128 * 1024)
-
-#if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
-static EFI_STATUS ClearArm64BootArgsHandoffPayloadVariable();
-#endif
 
 VOID
 CleanSensitiveData(BOOLEAN bClearBootParams)
@@ -128,7 +124,7 @@ CleanSensitiveData(BOOLEAN bClearBootParams)
 
 #if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
 	if (bClearBootParams) {
-		EFI_STATUS clearStatus = ClearArm64BootArgsHandoffPayloadVariable();
+		EFI_STATUS clearStatus = VCClearArm64BootArgsHandoff(&gEfiDcsVariableGuid);
 		if (EFI_ERROR(clearStatus)) {
 			ERR_PRINT(L"Can not clear ARM64 boot params: %r\n", clearStatus);
 		}
@@ -246,56 +242,15 @@ PrepareBootParams(
 
 #if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
 static EFI_STATUS
-ClearArm64BootArgsHandoffPayloadVariable()
-{
-	EFI_STATUS deleteStatus;
-	EFI_STATUS wipeStatus;
-	UINT8 zeroPayload[
-		sizeof(VeraCryptArm64BootArgsHandoffPayloadHeader) + sizeof(BOOT_PARAMS)];
-
-	deleteStatus = EfiSetVar(
-		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VARIABLE_NAME,
-		&gEfiDcsVariableGuid,
-		NULL,
-		0,
-		0);
-	if (!EFI_ERROR(deleteStatus) || deleteStatus == EFI_NOT_FOUND) {
-		return EFI_SUCCESS;
-	}
-
-	ZeroMem(zeroPayload, sizeof(zeroPayload));
-	wipeStatus = EfiSetVar(
-		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VARIABLE_NAME,
-		&gEfiDcsVariableGuid,
-		zeroPayload,
-		sizeof(zeroPayload),
-		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_ATTRIBUTES);
-	deleteStatus = EfiSetVar(
-		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VARIABLE_NAME,
-		&gEfiDcsVariableGuid,
-		NULL,
-		0,
-		0);
-	MEM_BURN(zeroPayload, sizeof(zeroPayload));
-
-	if (!EFI_ERROR(wipeStatus)
-		|| !EFI_ERROR(deleteStatus)
-		|| deleteStatus == EFI_NOT_FOUND) {
-		return EFI_SUCCESS;
-	}
-	return deleteStatus;
-}
-
-static EFI_STATUS
 PublishArm64BootArgsHandoffPayload()
 {
 	EFI_STATUS status;
-	UINTN headerSize;
-	UINTN payloadSize;
-	UINTN variableSize;
-	UINT8 *variable;
+	EFI_PHYSICAL_ADDRESS regionAddress = 0;
+	UINT8 *region;
 	UINT8 *payload;
+	VeraCryptArm64BootArgsHandoffDescriptor descriptor;
 	VeraCryptArm64BootArgsHandoffPayloadHeader *header;
+	VeraCryptArm64BootArgsHandoffAllocationTag *allocationTag;
 
 	if (bootParams == NULL) {
 		return EFI_NOT_READY;
@@ -304,43 +259,71 @@ PublishArm64BootArgsHandoffPayload()
 		return EFI_UNSUPPORTED;
 	}
 
-	headerSize = sizeof(VeraCryptArm64BootArgsHandoffPayloadHeader);
-	payloadSize = sizeof(*bootParams);
-	variableSize = headerSize + payloadSize;
-	variable = (UINT8 *)MEM_ALLOC(variableSize);
-	if (variable == NULL) {
-		return EFI_OUT_OF_RESOURCES;
+	status = gBS->AllocatePages(
+		AllocateAnyPages,
+		EfiRuntimeServicesData,
+		EFI_SIZE_TO_PAGES(VC_ARM64_BOOT_ARGS_HANDOFF_REGION_LENGTH),
+		&regionAddress);
+	if (EFI_ERROR(status)) {
+		return status;
 	}
 
-	header = (VeraCryptArm64BootArgsHandoffPayloadHeader *)variable;
-	payload = variable + headerSize;
-	CopyMem(payload, bootParams, payloadSize);
+	region = (UINT8*)(UINTN)regionAddress;
+	ZeroMem(region, VC_ARM64_BOOT_ARGS_HANDOFF_REGION_LENGTH);
+	header = (VeraCryptArm64BootArgsHandoffPayloadHeader*)region;
+	payload = region + sizeof(*header);
+	CopyMem(payload, bootParams, sizeof(*bootParams));
 
 	header->Magic = VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_MAGIC;
-	header->Version = VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VERSION;
-	header->Size = (UINT32)headerSize;
+	header->Version = VC_ARM64_BOOT_ARGS_HANDOFF_VERSION;
+	header->Size = (UINT32)sizeof(*header);
 	header->BootArgsOffset = TC_BOOT_LOADER_ARGS_OFFSET;
-	header->PayloadLength = (UINT32)payloadSize;
-	header->PayloadCrc32 = GetCrc32(payload, (int)payloadSize);
+	header->PayloadLength = (UINT32)sizeof(*bootParams);
+	header->PayloadCrc32 = GetCrc32(payload, (int)sizeof(*bootParams));
 	header->Crc32 = GetCrc32(
 		(uint8 *)header,
 		(int)((uint8 *)&header->Crc32 - (uint8 *)header));
 
-	status = EfiSetVar(
-		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_VARIABLE_NAME,
-		&gEfiDcsVariableGuid,
-		variable,
-		variableSize,
-		VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_ATTRIBUTES);
+	allocationTag = (VeraCryptArm64BootArgsHandoffAllocationTag*)(
+		region + VC_ARM64_BOOT_ARGS_HANDOFF_ALLOCATION_TAG_OFFSET);
+	allocationTag->Magic = VC_ARM64_BOOT_ARGS_HANDOFF_ALLOCATION_TAG_MAGIC;
+	allocationTag->Version = VC_ARM64_BOOT_ARGS_HANDOFF_VERSION;
+	allocationTag->Size = (UINT32)sizeof(*allocationTag);
+	allocationTag->PhysicalAddress = regionAddress;
+	allocationTag->RegionLength = VC_ARM64_BOOT_ARGS_HANDOFF_REGION_LENGTH;
+	allocationTag->Crc32 = GetCrc32(
+		(uint8*)allocationTag,
+		(int)((uint8*)&allocationTag->Crc32 - (uint8*)allocationTag));
 
-	MEM_BURN(variable, variableSize);
-	MEM_FREE(variable);
+	descriptor.Magic = VC_ARM64_BOOT_ARGS_HANDOFF_DESCRIPTOR_MAGIC;
+	descriptor.Version = VC_ARM64_BOOT_ARGS_HANDOFF_VERSION;
+	descriptor.Size = (UINT32)sizeof(descriptor);
+	descriptor.PhysicalAddress = regionAddress;
+	descriptor.RegionLength = VC_ARM64_BOOT_ARGS_HANDOFF_REGION_LENGTH;
+	descriptor.PayloadLength = (UINT32)VC_ARM64_BOOT_ARGS_HANDOFF_PAYLOAD_LENGTH;
+	descriptor.PayloadCrc32 = GetCrc32(region, (int)descriptor.PayloadLength);
+	descriptor.Crc32 = GetCrc32(
+		(uint8*)&descriptor,
+		(int)((uint8*)&descriptor.Crc32 - (uint8*)&descriptor));
+
+	status = EfiSetVar(
+		VC_ARM64_BOOT_ARGS_HANDOFF_VARIABLE_NAME,
+		&gEfiDcsVariableGuid,
+		&descriptor,
+		sizeof(descriptor),
+		VC_ARM64_BOOT_ARGS_HANDOFF_VARIABLE_ATTRIBUTES);
 
 	if (!EFI_ERROR(status)) {
 		MEM_BURN(bootParams, sizeof(*bootParams));
 		MEM_FREE(bootParams);
 		bootParams = NULL;
+	} else {
+		MEM_BURN(region, VC_ARM64_BOOT_ARGS_HANDOFF_REGION_LENGTH);
+		gBS->FreePages(
+			regionAddress,
+			EFI_SIZE_TO_PAGES(VC_ARM64_BOOT_ARGS_HANDOFF_REGION_LENGTH));
 	}
+	MEM_BURN(&descriptor, sizeof(descriptor));
 	return status;
 }
 #endif
@@ -1461,7 +1444,7 @@ UefiMain(
 	InitBio();
 	InitFS();
 #if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
-	res = ClearArm64BootArgsHandoffPayloadVariable();
+	res = VCClearArm64BootArgsHandoff(&gEfiDcsVariableGuid);
 	if (EFI_ERROR(res)) {
 		ERR_PRINT(L"Can not clear stale ARM64 boot params: %r\n", res);
 		return res;
@@ -1650,7 +1633,7 @@ UefiMain(
 		RollbackDcsIntSetup(TRUE);
 #if defined(_M_ARM64) || defined(MDE_CPU_AARCH64)
 		{
-			EFI_STATUS clearStatus = ClearArm64BootArgsHandoffPayloadVariable();
+			EFI_STATUS clearStatus = VCClearArm64BootArgsHandoff(&gEfiDcsVariableGuid);
 			if (EFI_ERROR(clearStatus)) {
 				ERR_PRINT(L"Can not clear ARM64 boot params: %r\n", clearStatus);
 				HaltPrint(L"ARM64 boot parameter cleanup failed");

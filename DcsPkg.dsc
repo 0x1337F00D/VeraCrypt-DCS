@@ -117,6 +117,4 @@
   DcsPkg/DcsRe/DcsRe.inf
   DcsPkg/DcsInfo/DcsInfo.inf
   DcsPkg/DcsBml/DcsBml.inf
-
-[Components.IA32, Components.X64]
   DcsPkg/LegacySpeaker/LegacySpeaker.inf
